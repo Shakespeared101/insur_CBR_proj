@@ -1,0 +1,362 @@
+================================================================================
+  INSURANCE UNDERWRITING CBR SYSTEM — ARCHITECTURE & WORKFLOW PIPELINE
+================================================================================
+
+OVERVIEW
+--------
+This system is a Knowledge-Based AI (KBAI) application for insurance claim
+underwriting. It combines Case-Based Reasoning (CBR) — the primary KBAI
+mechanism — with a Machine Learning (ML) baseline, fused through a Hybrid
+Decision Engine. Every decision is fully traceable: no black-box outcomes.
+
+The system strictly implements the CBR 4R cycle as defined in KBAI literature:
+  Retrieve → Reuse → Revise → Retain
+
+
+================================================================================
+  SYSTEM ARCHITECTURE
+================================================================================
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                        FRONTEND (React + Vite)                          │
+  │                                                                         │
+  │  ┌──────────────┐   ┌───────────────────────┐   ┌───────────────────┐  │
+  │  │  InputForm   │   │    DecisionPage        │   │   CaseBasePage    │  │
+  │  │  (claim form)│   │  ┌─────────────────┐  │   │  (browse cases)   │  │
+  │  │              │   │  │ MLvsCBRPanel    │  │   │                   │  │
+  │  │  22 fields   │   │  │ SimilarCases    │  │   │  paginated table  │  │
+  │  │  → POST      │   │  │ ExplanationPanel│  │   │  filter by source │  │
+  │  │  /predict    │   │  └─────────────────┘  │   │                   │  │
+  │  └──────────────┘   └───────────────────────┘   └───────────────────┘  │
+  └───────────────────────────────┬─────────────────────────────────────────┘
+                                  │ HTTP (proxied via Vite → port 8000)
+  ┌───────────────────────────────▼─────────────────────────────────────────┐
+  │                    BACKEND (FastAPI + Python 3.13)                       │
+  │                                                                         │
+  │  Endpoints:                                                             │
+  │    POST /predict          — full pipeline, returns decision trace       │
+  │    GET  /cases            — paginated case base listing                 │
+  │    GET  /predictions/{id} — retrieve past prediction with full trace    │
+  │    GET  /health           — liveness check                              │
+  │                                                                         │
+  │  ┌───────────────┐   ┌────────────────────┐   ┌──────────────────────┐ │
+  │  │  ML Engine    │   │   CBR Engine        │   │   Hybrid Engine      │ │
+  │  │ (ml/)         │   │   (cbr/)            │   │   (hybrid/)          │ │
+  │  │               │   │                     │   │                      │ │
+  │  │  LR + RF      │   │  Retrieve           │   │  Confidence-gated    │ │
+  │  │  sklearn      │   │  Reuse              │   │  Weighted fusion     │ │
+  │  │  pipelines    │   │  Revise (rules)     │   │  alpha=0.40          │ │
+  │  │               │   │  Retain             │   │                      │ │
+  │  └───────┬───────┘   └─────────┬──────────┘   └──────────┬───────────┘ │
+  │          └───────────────────► Hybrid Engine ◄────────────┘             │
+  │                                                                         │
+  │  ┌──────────────────────────────────────────────────────────────────┐   │
+  │  │                    SQLite Database                               │   │
+  │  │  tables: cases | predictions | meta                             │   │
+  │  └──────────────────────────────────────────────────────────────────┘   │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+
+================================================================================
+  KNOWLEDGE REPRESENTATION
+================================================================================
+
+Every case is stored as three distinct parts — a core KBAI design principle
+that separates knowledge from computation:
+
+  CASE = {
+    problem  : what was observed (22 human-readable feature fields)
+    solution : what decision was made + confidence + reasoning text
+    outcome  : ground truth (actual label, claim amount, fraud flag, severity)
+  }
+
+Feature weights encode domain importance (must sum to 1.0):
+
+  fraud_reported              : 0.20   ← strongest fraud signal
+  incident_severity           : 0.15   ← damage level drives cost
+  total_claim_amount          : 0.15   ← direct financial exposure
+  incident_type               : 0.10   ← collision vs theft vs parked car
+  policy_deductable           : 0.08   ← policyholder's skin-in-the-game
+  months_as_customer          : 0.07   ← loyalty signal
+  age                         : 0.06   ← demographic proxy
+  witnesses                   : 0.05   ← incident corroboration
+  bodily_injuries             : 0.05   ← injury severity
+  number_of_vehicles_involved : 0.05   ← incident complexity
+  property_damage             : 0.04   ← additional damage indicator
+
+Similarity types (all explainable, no black-box distances):
+  • Exact-match categorical   : sim = 1.0 if equal, 0.0 otherwise
+  • Graded-ordinal severity   : sim = 1 - |rank_q - rank_c| / max_distance
+                                (Trivial < Minor < Major < Total Loss)
+  • Normalised numeric        : sim = 1 - |q - c| / (max - min)
+
+
+================================================================================
+  DECISION PIPELINE — STEP BY STEP
+================================================================================
+
+A new claim arrives as a POST /predict request. The pipeline executes in order:
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  STEP 0 — Input                                                             │
+│                                                                             │
+│  A JSON payload with 22+ claim fields is validated by Pydantic.            │
+│  The raw dict is passed unchanged to all downstream components.            │
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │
+                          ┌────────────▼────────────┐
+                          │   STEP 1 — ML STAGE      │
+                          │                          │
+                          │  Both sklearn pipelines  │
+                          │  run predict_proba():    │
+                          │                          │
+                          │  LR  → P(DECLINE)        │
+                          │  RF  → P(DECLINE)        │
+                          │  Ensemble = avg(LR, RF)  │
+                          │                          │
+                          │  Confidence labels:      │
+                          │   HIGH   if conf ≥ 0.80  │
+                          │   MEDIUM if conf ≥ 0.70  │
+                          │   LOW    if conf < 0.70  │
+                          └────────────┬─────────────┘
+                                       │
+                   ┌───────────────────▼──────────────────────┐
+                   │         CONFIDENCE GATE CHECK             │
+                   │                                           │
+                   │  Is ML ensemble confidence ≥ 0.70?        │
+                   └────────┬──────────────────────┬───────────┘
+                            │ NO                   │ YES
+              ┌─────────────▼──────────┐           │
+              │  STEP 2 — CBR STAGE    │           │  (CBR still runs for
+              │  (4R Cycle)            │           │   display, but ML
+              │                        │           │   decision is trusted)
+              │ ── RETRIEVE ──────────│           │
+              │  Score all 1000 cases │           │
+              │  by feature-weighted  │           │
+              │  similarity.          │           │
+              │  Return top-K=5 cases │           │
+              │  with full breakdown. │           │
+              │                        │           │
+              │ ── REUSE ─────────────│           │
+              │  Weighted vote:       │           │
+              │  risk = Σ(sim_i if    │           │
+              │  DECLINE_i) / Σ(sim_i)│           │
+              │  → initial decision   │           │
+              │                        │           │
+              │ ── REVISE ────────────│           │
+              │  Fire domain rules    │           │
+              │  in priority order:   │           │
+              │                        │           │
+              │  RULE_001 (P=1)       │           │
+              │   Fraud flag → force  │           │
+              │   DECLINE (override)  │           │
+              │                        │           │
+              │  RULE_002 (P=2)       │           │
+              │   Major dmg, 0 wit-   │           │
+              │   nesses → +0.18 risk │           │
+              │                        │           │
+              │  RULE_003 (P=2)       │           │
+              │   Vehicle theft, no   │           │
+              │   police → +0.15 risk │           │
+              │                        │           │
+              │  RULE_004 (P=3)       │           │
+              │   Claim > 150% avg    │           │
+              │   similar → +0.12     │           │
+              │                        │           │
+              │  RULE_005 (P=3)       │           │
+              │   Total loss >$80k    │           │
+              │   → +0.10 risk        │           │
+              │                        │           │
+              │  RULE_006 (P=4)       │           │
+              │   3+ vehicles, 2+     │           │
+              │   injuries → +0.08    │           │
+              │                        │           │
+              │  RULE_007 (P=4)       │           │
+              │   300+ months customer│           │
+              │   & claim <$25k       │           │
+              │   → -0.12 risk        │           │
+              │                        │           │
+              │  RULE_008 (P=5)       │           │
+              │   ≥80% similar cases  │           │
+              │   declined → +0.08    │           │
+              │                        │           │
+              │  RULE_009 (P=5)       │           │
+              │   ≥80% similar cases  │           │
+              │   approved → -0.08    │           │
+              │                        │           │
+              │  RULE_010 (P=5)       │           │
+              │   Parked, minor dmg,  │           │
+              │   <$15k → -0.10 risk  │           │
+              │                        │           │
+              │  revised_risk = clamp │           │
+              │  (initial ± deltas,   │           │
+              │  0.0 – 1.0)           │           │
+              │                        │           │
+              │ ── RETAIN ────────────│           │
+              │  Dedup check (last 50)│           │
+              │  Add new case to base │           │
+              │  Persist to SQLite    │           │
+              └─────────────┬──────────┘           │
+                            │                      │
+              ┌─────────────▼──────────────────────▼────────────┐
+              │            STEP 3 — HYBRID FUSION                │
+              │                                                  │
+              │  If ML NOT confident (gating triggered):         │
+              │    hybrid_score = 0.40 × ML_prob                 │
+              │                 + 0.60 × CBR_risk                │
+              │    method_used = "HYBRID_FUSION"                 │
+              │                                                  │
+              │  If ML IS confident:                             │
+              │    hybrid_score = ML_prob                        │
+              │    method_used = "ML_ONLY"                       │
+              │                                                  │
+              │  final_decision = DECLINE if score ≥ 0.5         │
+              │                   APPROVE otherwise              │
+              └──────────────────────────┬───────────────────────┘
+                                         │
+              ┌──────────────────────────▼───────────────────────┐
+              │            STEP 4 — AUDIT LOG                     │
+              │                                                  │
+              │  Full trace JSON persisted to predictions table:  │
+              │   • input_summary                                │
+              │   • ml_stage (lr, rf, ensemble)                  │
+              │   • cbr_stage (retrieve, reuse, revise)          │
+              │   • hybrid_stage (fusion detail, reasoning)      │
+              │   • retained_case_id                             │
+              └──────────────────────────┬───────────────────────┘
+                                         │
+              ┌──────────────────────────▼───────────────────────┐
+              │            RESPONSE to UI                         │
+              │                                                  │
+              │  {                                               │
+              │    prediction_id, final_decision,               │
+              │    final_risk, final_confidence,                 │
+              │    method_used, reasoning,                       │
+              │    ml_stage, cbr_stage, hybrid_stage            │
+              │  }                                               │
+              └──────────────────────────────────────────────────┘
+
+
+================================================================================
+  DATA FLOW: FROM CSV TO DECISION
+================================================================================
+
+  insurance_claims.csv
+        │
+        ▼
+  load_and_clean()
+    • Replace '?' → NaN
+    • Drop _c39 column
+    • Impute: median for numeric, mode for categorical
+    • Clip negative claim amounts to 0
+        │
+        ▼
+  build_label()
+    • DECLINE if: fraud_reported == 'Y'
+                  OR incident_severity == 'Major Damage'
+                  OR total_claim_amount > 75th percentile ($70,592)
+    • Stores binary label (0/1) in 'underwriting_label' column
+        │
+        ├──────────────────────────────────────────────────────────┐
+        │                                                          │
+        ▼                                                          ▼
+  train_models()                                           Populate case base
+    • ColumnTransformer:                                     • extract_cbr_problem()
+      - numeric: impute → scale                               extracts 22-field
+      - categorical: impute → OHE                             human-readable dict
+    • Trains LR + RF pipelines                             • Stored as JSON blobs
+    • Saves .pkl to backend/models/                          in SQLite CaseRecord
+    • LR AUC ≈ 0.95, RF AUC ≈ 0.96                        • Numeric ranges stored
+                                                             in MetaRecord for
+                                                             similarity normalisation
+
+
+================================================================================
+  FILE STRUCTURE
+================================================================================
+
+  insur_CBR_proj/
+  ├── insurance_claims.csv          Raw dataset (1000 rows, 40 columns)
+  │
+  ├── backend/
+  │   ├── config.py                 Central config: weights, thresholds, paths
+  │   ├── database.py               SQLAlchemy ORM + session factory
+  │   ├── init_system.py            One-time setup: clean → label → train → load
+  │   ├── main.py                   FastAPI app (4 endpoints)
+  │   ├── requirements.txt          Python dependencies
+  │   │
+  │   ├── cbr/
+  │   │   ├── case_representation.py  Case, Problem, Solution, Outcome dataclasses
+  │   │   ├── similarity.py           Feature-weighted explainable similarity
+  │   │   ├── rules.py                10 domain rules (Rule class + RULE_BASE list)
+  │   │   └── cbr_engine.py           4R orchestrator: retrieve/reuse/revise/retain
+  │   │
+  │   ├── ml/
+  │   │   ├── preprocessor.py       Data cleaning, labelling, feature extraction
+  │   │   ├── trainer.py            sklearn pipeline training + evaluation
+  │   │   └── predictor.py          Model loading + inference (predict_ml)
+  │   │
+  │   ├── hybrid/
+  │   │   └── engine.py             Confidence-gated + weighted fusion logic
+  │   │
+  │   └── models/                   (created at runtime)
+  │       ├── logistic_regression.pkl
+  │       └── random_forest.pkl
+  │
+  └── frontend/
+      ├── index.html
+      ├── package.json
+      ├── vite.config.js            Dev proxy: /api → localhost:8000
+      └── src/
+          ├── main.jsx              React entry point
+          ├── App.jsx               Router + shared state
+          ├── index.css             Global styles + design tokens
+          ├── services/
+          │   └── api.js            Axios client (submitClaim, listCases, etc.)
+          └── components/
+              ├── InputForm.jsx         22-field claim entry form
+              ├── DecisionPage.jsx      Decision hero card + layout
+              ├── MLvsCBRPanel.jsx      Side-by-side LR / RF / CBR comparison
+              ├── SimilarCasesPanel.jsx Top-K retrieved cases, expandable breakdown
+              ├── ExplanationPanel.jsx  Step-by-step 4R trace with rule details
+              └── CaseBasePage.jsx      Paginated case base browser
+
+
+================================================================================
+  KEY DESIGN DECISIONS
+================================================================================
+
+1. SEPARATION OF KNOWLEDGE FROM COMPUTATION
+   config.py is the single source of truth for all domain knowledge
+   (feature weights, severity order, thresholds). Computation modules
+   import from it; they never hardcode domain values.
+
+2. FULL TRACEABILITY
+   Every feature contributes a documented, interpretable score. The
+   breakdown is always returned — there is no step where reasoning
+   is lost. The UI can display exactly why a case scored 73% similar.
+
+3. RULES AS FIRST-CLASS OBJECTS
+   Domain rules are not buried as if/else branches. Each Rule instance
+   carries its id, name, condition, action, risk_delta, explanation,
+   and priority. This makes the rule base auditable and extensible.
+
+4. HYBRID DECISION LOGGING
+   The system logs WHICH method was used (ML_ONLY vs HYBRID_FUSION),
+   whether the confidence gate triggered, and each model's individual
+   contribution. This supports post-hoc audit.
+
+5. DEDUPLICATION IN RETAIN
+   Before adding a new case, the engine checks the last 50 retained
+   cases for near-duplicates (same fraud/type/severity + within 5%
+   claim amount). This prevents case base bloat from repeated queries.
+
+6. HUMAN-READABLE STORAGE
+   Cases are stored as JSON blobs of human-readable dicts, not as
+   numeric vectors. This allows case inspection, debugging, and
+   future re-use without re-decoding.
+
+
+================================================================================
+  END OF DOCUMENT
+================================================================================
